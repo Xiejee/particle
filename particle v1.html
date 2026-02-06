@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>星际粒子 - 手势交互版 V2</title>
+    <!-- 引入 Three.js (更换为 cdnjs 源以提高稳定性) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js"></script>
+    <!-- 引入 MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; }
+        
+        /* UI 界面 */
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            pointer-events: none;
+            z-index: 10;
+        }
+        
+        .panel {
+            background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(10px);
+            padding: 15px 25px;
+            border-radius: 12px;
+            border-left: 4px solid #ff6600;
+            color: #fff;
+            margin-bottom: 15px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+            transition: all 0.3s ease;
+        }
+
+        .status-title { font-size: 1.2rem; font-weight: bold; margin-bottom: 5px; color: #ffaa00; }
+        .status-text { font-size: 0.9rem; color: #ddd; }
+        .gesture-icon { font-size: 1.5rem; display: inline-block; width: 30px; text-align: center; margin-right: 10px; }
+
+        /* 摄像头预览 (右下角) */
+        #cam-preview {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 200px;
+            height: 150px;
+            border: 2px solid rgba(255, 255, 255, 0.2);
+            border-radius: 10px;
+            overflow: hidden;
+            transform: scaleX(-1); /* 镜像显示 */
+            background: #111;
+            z-index: 5;
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+
+        /* 加载遮罩 */
+        #loader {
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: #000;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 100;
+            color: #ff6600;
+        }
+        .spinner {
+            width: 50px; height: 50px;
+            border: 5px solid rgba(255,102,0, 0.2);
+            border-top: 5px solid #ff6600;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+<!-- 加载动画 -->
+<div id="loader">
+    <div class="spinner"></div>
+    <div id="loading-text">启动星际引擎 (加载模型中)...</div>
+</div>
+
+<!-- UI 显示 -->
+<div id="ui-layer">
+    <div class="panel">
+        <div class="status-title" id="mode-display">当前模式: 橙色星球</div>
+        <div class="status-text" id="gesture-display">等待手势...</div>
+    </div>
+    <div class="panel" style="border-left-color: #00aaff;">
+        <div class="status-text">
+            👋 <b>旋转</b>: 转动手掌控制视角<br>
+            ✊ <b>握拳后拉</b>: 快速远离 (加速)<br>
+            🖐 <b>张开前推</b>: 快速靠近 (减速)<br>
+            ✌️ <b>V字手势</b>: 切换图案
+        </div>
+    </div>
+</div>
+
+<!-- 摄像头 -->
+<div id="cam-preview">
+    <video id="input-video" playsinline></video>
+</div>
+
+<!-- WebGL 画布 -->
+<div id="canvas-container"></div>
+
+<script>
+    // 确保页面加载完成后再执行，防止 THREE 未定义错误
+    window.onload = function() {
+        initApp();
+    };
+
+    function initApp() {
+        // 检查库是否加载成功
+        if (typeof THREE === 'undefined') {
+            document.getElementById('loading-text').innerText = "加载失败: Three.js 未加载，请检查网络";
+            return;
+        }
+        if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
+            document.getElementById('loading-text').innerText = "加载失败: MediaPipe 未加载，请检查网络";
+            return;
+        }
+
+        // --- 全局配置 ---
+        const CONFIG = {
+            particleCount: 8000,   // 粒子总数
+            particleSize: 0.6,     // 粒子大小 (很大很亮)
+            minDistance: 8,        // 最小距离
+            maxDistance: 80,       // 最大距离
+            rotationSensitivity: 2.5 // 旋转灵敏度
+        };
+
+        // --- 状态管理 ---
+        const state = {
+            distance: 30,          // 当前相机距离
+            targetDistance: 30,    // 目标距离 (用于平滑插值)
+            rotation: 0,           // 当前角度
+            targetRotation: 0,     // 目标角度
+            lastHandZ: 0,          // 上一帧手部Z坐标
+            modeIndex: 0,          // 当前图案模式索引
+            isModeSwitching: false // 防止V手势连续触发
+        };
+
+        const MODES = [
+            { name: "橙色星球", type: "PLANET" },
+            { name: "银河漩涡", type: "GALAXY" },
+            { name: "量子力场", type: "CUBE" }
+        ];
+
+        // --- Three.js 初始化 ---
+        const scene = new THREE.Scene();
+        // 加上一点环境雾气
+        scene.fog = new THREE.FogExp2(0x000000, 0.002);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // 优化性能
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        // --- 粒子系统 ---
+        
+        // 1. 创建发光纹理 (让粒子看起来像球体)
+        function createSprite() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64; canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');       // 中心亮白
+            gradient.addColorStop(0.2, 'rgba(255, 255, 255, 0.8)');   // 高光区
+            gradient.addColorStop(0.5, 'rgba(255, 255, 255, 0.2)');   // 边缘衰减
+            gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');             // 透明背景
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0,0,64,64);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(CONFIG.particleCount * 3);
+        const colors = new Float32Array(CONFIG.particleCount * 3);
+        const sizes = new Float32Array(CONFIG.particleCount); // 每个粒子独立大小
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1)); // 如果ShaderMaterial需要, 这里用PointsMaterial自带size
+
+        const material = new THREE.PointsMaterial({
+            size: CONFIG.particleSize,
+            map: createSprite(),
+            vertexColors: true,
+            blending: THREE.AdditiveBlending, // 叠加发光模式
+            depthWrite: false,
+            transparent: true,
+            opacity: 0.9
+        });
+
+        const particleSystem = new THREE.Points(geometry, material);
+        scene.add(particleSystem);
+
+        // --- 图案生成逻辑 ---
+        function updateParticles(modeType) {
+            const pos = geometry.attributes.position.array;
+            const col = geometry.attributes.color.array;
+            const color = new THREE.Color();
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const i3 = i * 3;
+                let x, y, z;
+
+                if (modeType === "PLANET") {
+                    // 模式1: 绚烂的橙色星球 + 星环
+                    const isRing = i > CONFIG.particleCount * 0.65; // 35%是环
+                    
+                    if (!isRing) {
+                        // 球体部分：表面密集，内部稀疏
+                        const r = 5 * (1 - Math.pow(Math.random(), 3) * 0.5); // 聚集在表面
+                        const theta = Math.random() * Math.PI * 2;
+                        const phi = Math.acos(2 * Math.random() - 1);
+                        x = r * Math.sin(phi) * Math.cos(theta);
+                        y = r * Math.sin(phi) * Math.sin(theta);
+                        z = r * Math.cos(phi);
+                        
+                        // 橙色系
+                        color.setHSL(0.08 + Math.random() * 0.05, 1.0, 0.6);
+                    } else {
+                        // 星环部分：两层
+                        const ringLayer = Math.random() > 0.5 ? 8 : 12; // 两层环半径
+                        const r = ringLayer + (Math.random() - 0.5) * 1.5;
+                        const angle = Math.random() * Math.PI * 2;
+                        // 稍微有点厚度
+                        x = r * Math.cos(angle);
+                        y = (Math.random() - 0.5) * 0.3; 
+                        z = r * Math.sin(angle);
+
+                        // 白色粒子
+                        color.setHSL(0, 0, 1.0);
+                    }
+
+                } else if (modeType === "GALAXY") {
+                    // 模式2: 银河漩涡 (紫蓝色)
+                    const branchAngle = (i % 3) * ((2 * Math.PI) / 3);
+                    const radius = Math.random() * 20 + 2;
+                    const spin = radius * 0.5;
+                    const angle = branchAngle + spin;
+                    
+                    const randomOffset = Math.pow(Math.random(), 3) * (20 - radius) * 0.5;
+
+                    x = Math.cos(angle) * radius + (Math.random()-0.5) * randomOffset;
+                    y = (Math.random()-0.5) * (radius * 0.2); // 扁平
+                    z = Math.sin(angle) * radius + (Math.random()-0.5) * randomOffset;
+
+                    // 蓝紫色系
+                    color.setHSL(0.6 + Math.random() * 0.2, 0.9, 0.7);
+
+                } else if (modeType === "CUBE") {
+                    // 模式3: 量子方块场 (赛博绿)
+                    const range = 15;
+                    x = (Math.random() - 0.5) * range;
+                    y = (Math.random() - 0.5) * range;
+                    z = (Math.random() - 0.5) * range;
+                    
+                    // 离散化成网格点
+                    const gridSize = 1.0;
+                    x = Math.round(x / gridSize) * gridSize;
+                    y = Math.round(y / gridSize) * gridSize;
+                    z = Math.round(z / gridSize) * gridSize;
+
+                    // 绿色/青色
+                    color.setHSL(0.4 + Math.random() * 0.1, 1.0, 0.6);
+                }
+
+                pos[i3] = x;
+                pos[i3+1] = y;
+                pos[i3+2] = z;
+
+                col[i3] = color.r;
+                col[i3+1] = color.g;
+                col[i3+2] = color.b;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+        }
+
+        // 初始化第一种模式
+        updateParticles("PLANET");
+
+
+        // --- MediaPipe 逻辑 ---
+        const videoElement = document.getElementById('input-video');
+        const uiMode = document.getElementById('mode-display');
+        const uiGesture = document.getElementById('gesture-display');
+
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults(onHandsResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+        cameraUtils.start().then(() => {
+            document.getElementById('loader').style.display = 'none';
+        });
+
+
+        // --- 核心交互逻辑 ---
+        function onHandsResults(results) {
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                uiGesture.innerHTML = "未检测到手部";
+                return;
+            }
+
+            const landmarks = results.multiHandLandmarks[0];
+
+            // 1. 旋转计算 (修复版)
+            // 使用 手腕(0) 到 中指指节(9) 的向量来计算手掌的偏转角
+            const wrist = landmarks[0];
+            const middleMCP = landmarks[9];
+            
+            const dx = middleMCP.x - wrist.x;
+            const dy = middleMCP.y - wrist.y;
+            
+            let angle = Math.atan2(dx, -dy); // -dy 因为屏幕坐标Y轴向下
+            
+            // 目标角度平滑过渡
+            state.targetRotation = angle * CONFIG.rotationSensitivity;
+
+
+            // 2. 手势识别 & 缩放控制
+            
+            // 计算指尖到手腕的平均距离
+            const tips = [8, 12, 16, 20];
+            let avgDist = 0;
+            for (let i of tips) {
+                const d = Math.sqrt(Math.pow(landmarks[i].x - wrist.x, 2) + Math.pow(landmarks[i].y - wrist.y, 2));
+                avgDist += d;
+            }
+            avgDist /= 4;
+
+            // V字手势识别
+            const isIndexOpen = landmarks[8].y < landmarks[6].y;
+            const isMiddleOpen = landmarks[12].y < landmarks[10].y;
+            const isRingClosed = landmarks[16].y > landmarks[14].y;
+            const isPinkyClosed = landmarks[20].y > landmarks[18].y;
+            
+            const isVGesture = isIndexOpen && isMiddleOpen && isRingClosed && isPinkyClosed;
+            const isFist = avgDist < 0.25;
+            const isOpen = avgDist > 0.45;
+
+            const currentZ = landmarks[0].z; 
+            const zDelta = currentZ - state.lastHandZ;
+
+            if (isVGesture) {
+                uiGesture.innerHTML = "✌️ 检测到 V 字手势";
+                if (!state.isModeSwitching) {
+                    state.isModeSwitching = true;
+                    // 切换模式
+                    state.modeIndex = (state.modeIndex + 1) % MODES.length;
+                    const nextMode = MODES[state.modeIndex];
+                    
+                    updateParticles(nextMode.type);
+                    uiMode.innerText = `当前模式: ${nextMode.name}`;
+                    uiMode.style.color = state.modeIndex === 1 ? '#aa88ff' : (state.modeIndex === 2 ? '#00ffaa' : '#ffaa00');
+
+                    setTimeout(() => { state.isModeSwitching = false; }, 1500);
+                }
+            } 
+            else if (isFist) {
+                uiGesture.innerHTML = "✊ 握拳 | 拉远中...";
+                const speedFactor = Math.pow(state.targetDistance / CONFIG.maxDistance, 2) * 1.5 + 0.2;
+                state.targetDistance += speedFactor;
+                
+            } 
+            else if (isOpen) {
+                uiGesture.innerHTML = "🖐 张开 | 靠近中...";
+                const distToMin = Math.max(0, state.targetDistance - CONFIG.minDistance);
+                const speedFactor = (distToMin / 20) + 0.1;
+                state.targetDistance -= speedFactor;
+            } 
+            else {
+                uiGesture.innerHTML = "👋 旋转控制中";
+            }
+
+            state.targetDistance = Math.max(CONFIG.minDistance, Math.min(CONFIG.maxDistance, state.targetDistance));
+            state.lastHandZ = currentZ;
+        }
+
+
+        // --- 动画循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 1. 平滑插值 (Lerp)
+            const lerpFactor = 0.05;
+            state.rotation += (state.targetRotation - state.rotation) * lerpFactor;
+            state.distance += (state.targetDistance - state.distance) * 0.1;
+
+            // 2. 更新相机位置
+            camera.position.x = state.distance * Math.sin(state.rotation);
+            camera.position.z = state.distance * Math.cos(state.rotation);
+            camera.position.y = state.distance * 0.3; 
+            
+            camera.lookAt(0, 0, 0);
+
+            // 3. 粒子自转
+            if(particleSystem) {
+                particleSystem.rotation.y += 0.001;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // 窗口大小适配
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // 启动动画
+        animate();
+    }
+</script>
+</body>
+</html>
